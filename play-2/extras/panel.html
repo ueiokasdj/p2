@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Play-2 TST games</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="setup" class="setup">
+    <header class="brand">
+      <div>
+        <h1>Play-2 <small>PCSX2 edition</small></h1>
+        <p>PS2 emulator in your browser (PCSX2 via TabStationToo). Your files stay on your own device.</p>
+      </div>
+      <button id="closePanel" class="btn ghost" type="button" title="Show the console">Console ✕</button>
+    </header>
+
+    <p id="biosNeeded" class="error" role="alert" hidden>This emulator needs a PS2 BIOS from your own console. Add it under Settings (a file or from a GitHub release).</p>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab" type="button" role="tab" data-tab="games" aria-selected="true">Games</button>
+      <button class="tab" type="button" role="tab" data-tab="github" aria-selected="false">GitHub</button>
+      <button class="tab" type="button" role="tab" data-tab="settings" aria-selected="false">Settings</button>
+    </nav>
+
+    <div class="stack" data-panel="games">
+      <section id="librarySection" class="card" hidden>
+        <div class="card-head">
+          <h2>Saved games</h2>
+          <span id="storageInfo" class="pill"></span>
+        </div>
+        <p class="hint small">Tap a game to open it, then press Play.</p>
+        <ul id="library" class="library"></ul>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Add from this device</h2>
+          <span id="gameStatus" class="pill">Nothing selected</span>
+        </div>
+        <p class="hint">Formats: <code>.iso</code>, <code>.bin</code> (or a <code>.cue</code> with its one <code>.bin</code>), <code>.img</code>, or compressed <code>.chd</code>, <code>.cso</code>, <code>.zso</code>, <code>.gz</code>. <code>.chd</code> and <code>.cso</code> take the least space.</p>
+        <label class="btn">
+          <input id="gameInput" type="file" multiple accept=".iso,.cso,.zso,.chd,.bin,.img,.cue,.gz,.ISO,.CSO,.ZSO,.CHD,.BIN,.IMG,.CUE,.GZ">
+          Choose game file
+        </label>
+        <ul id="gameFiles" class="files"></ul>
+        <p id="gameRegion" class="hint small" hidden></p>
+        <label class="check">
+          <input id="saveToLibrary" type="checkbox" checked>
+          <span>Keep this game in "Saved games" so next time you can just tap it, without choosing the file again. The game is copied into browser storage, so it needs as much space as the game file.</span>
+        </label>
+      </section>
+
+      <button id="startBtn" class="btn primary big" type="button" disabled>Start playing</button>
+      <p id="setupError" class="error" role="alert" hidden></p>
+    </div>
+
+    <!-- ----- GitHub tab ----- -->
+    <div class="stack" data-panel="github" hidden>
+      <section class="card">
+        <div class="card-head">
+          <h2>Find games on GitHub</h2>
+          <span id="ghStatus" class="pill">No repo yet</span>
+        </div>
+        <p class="hint">Paste a GitHub repository (<code>owner/repo</code> or its URL). Every release is searched for PS2 games (<code>.iso</code>, <code>.cso</code>, <code>.zso</code>, <code>.chd</code>, <code>.bin</code>, a <code>.zip</code>, or a file split into <code>.001</code>, <code>.002</code>… parts). Only use repos that legally host the files. A PS2 BIOS file in a release (a 4 MB <code>.bin</code> named like <code>SCPH-39001.bin</code>) is listed as BIOS and installs as your BIOS.</p>
+        <div class="row nowrap">
+          <input id="ghRepo" class="input" type="text" placeholder="owner/repo or https://github.com/owner/repo" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button id="ghSearch" class="btn primary" type="button">Search</button>
+        </div>
+        <p class="hint small">GitHub allows about 60 searches per hour without a token (add one in Settings). Web pages can't download GitHub release files directly, so installs go through a download proxy (Settings, a default is set). If a download fails, the row shows download links and an "Add downloaded file(s)" button. GitHub release files are limited to 2 GB each, so big DVD games are usually shared as CHD/CSO or split into parts.</p>
+      </section>
+      <p id="ghError" class="error" role="alert" hidden></p>
+      <div id="ghResults" class="stack"></div>
+    </div>
+
+    <!-- ----- Settings tab ----- -->
+    <div class="stack" data-panel="settings" hidden>
+      <section class="card">
+        <div class="card-head">
+          <h2>PS2 BIOS (required)</h2>
+          <span id="biosStatus" class="pill">Needed</span>
+        </div>
+        <p class="hint">PCSX2 runs the real PS2 BIOS, so it needs a BIOS dump from your own console (usually a 4 MB <code>.bin</code>, e.g. <code>SCPH-39001.bin</code>). Several can be kept; the one marked "In use" starts the games. They are stored only in this browser.</p>
+        <div class="row">
+          <label class="btn">
+            <input id="biosInput" type="file" accept=".bin,.BIN,.rom,.ROM,.rom0,.ROM0" hidden>
+            Add BIOS file
+          </label>
+          <button id="biosFromGh" class="btn ghost" type="button">Get from a GitHub release</button>
+        </div>
+        <ul id="biosList" class="files"></ul>
+        <p id="biosError" class="error" role="alert" hidden></p>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>Controls</h2></div>
+        <label class="field">
+          <span>On-screen touch controls</span>
+          <select id="touchMode" class="input">
+            <option value="auto">On touch screens</option>
+            <option value="on">Always</option>
+            <option value="off">Off</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Keyboard layout</span>
+          <select id="keyPreset" class="input">
+            <option value="default">TabStationToo default (WASD = left stick, arrows = D-pad)</option>
+            <option value="wasd">WASD = D-pad, arrows = left stick</option>
+          </select>
+        </label>
+        <p class="hint small">Face buttons: K ✕, L ○, J □, I △; Q/E L1/R1, 1/3 L2/R2; Enter Start, Backspace Select. Every key can be changed on the controller drawn under the console. Gamepads work as they are (Xbox, DualShock, DualSense…).</p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>GitHub token (optional)</h2>
+          <span id="tokenStatus" class="pill">Not set</span>
+        </div>
+        <p class="hint">Raises the GitHub API limit from 60 to 5,000 requests per hour and lets you use private repos you can access. It is stored only in this browser and sent only to GitHub (and to your download proxy for private files).</p>
+        <div class="row nowrap">
+          <input id="tokenInput" class="input" type="password" placeholder="ghp_… or github_pat_…" autocomplete="off" spellcheck="false">
+          <button id="tokenSave" class="btn" type="button">Save</button>
+          <button id="tokenClear" class="btn ghost" type="button" hidden>Remove</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Download proxy (optional)</h2>
+          <span id="proxyStatus" class="pill">Not set</span>
+        </div>
+        <p class="hint">GitHub does not let web pages download release files directly (the file host sends no CORS headers), so GitHub installs go through a small proxy. A default one is already set. To use your own (for example a free Cloudflare Worker, code in the README), enter its address with <code>{url}</code> where the file address goes, e.g. <code>https://your-worker.workers.dev/?url={url}</code>, and press Save. Saving an empty box turns the proxy off; then you can still download a file yourself and add it by hand.</p>
+        <div class="row nowrap">
+          <input id="proxyInput" class="input" type="text" placeholder="https://your-worker.workers.dev/?url={url}" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button id="proxySave" class="btn" type="button">Save</button>
+          <button id="proxyReset" class="btn ghost" type="button" hidden>Use default</button>
+        </div>
+        <p id="proxyError" class="error" role="alert" hidden></p>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>Low-end devices</h2></div>
+        <p class="hint">On the console page: <b>CLOCK</b> on the remote underclocks the PS2's CPU per game (75/60/50 %), which helps heavy scenes on slow devices; <b>MENU</b> → Graphics picks the renderer and Native resolution (the lightest). Close other tabs: the emulator reserves 512 MB of memory.</p>
+      </section>
+    </div>
+
+    <footer class="foot">
+      Emulator: <a href="https://github.com/TabStationToo/TabStationToo" target="_blank" rel="noopener">TabStationToo</a> (PCSX2 compiled to WebAssembly), GPL-3.0. No BIOS or games are included.
+    </footer>
+  </main>
+
+  <div id="sheet" class="sheet" hidden>
+    <div class="sheet-card" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+      <h2 id="sheetTitle"></h2>
+      <p id="sheetMeta" class="hint"></p>
+      <p id="sheetRegion" class="hint"></p>
+      <ul id="sheetFiles" class="files"></ul>
+      <button id="sheetPlay" class="btn primary big" type="button">▶ Play</button>
+      <div class="row">
+        <button id="sheetDelete" class="btn ghost danger" type="button">Delete from cache</button>
+        <button id="sheetClose" class="btn ghost" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script type="module" src="panel.js"></script>
+</body>
+</html>

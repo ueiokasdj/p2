@@ -1,0 +1,65 @@
+/* Play-2 additions over the TabStationToo page (extras/host.js). */
+#p2-overlay { position: fixed; inset: 0; z-index: 2147483000; background: #0b0d1a; }
+#p2-overlay[hidden] { display: none; }
+#p2-panel { width: 100%; height: 100%; border: 0; display: block; background: #0b0d1a; }
+#p2-open { position: fixed; z-index: 2147482999; left: 50%; top: max(8px, env(safe-area-inset-top)); transform: translateX(-50%); padding: 8px 14px; border-radius: 999px; border: 1px solid rgba(255,255,255,.25); background: rgba(20,22,40,.85); color: #fff; font: 600 14px system-ui, sans-serif; cursor: pointer; }
+#p2-open[hidden] { display: none; }
+
+#p2-touch { position: fixed; inset: 0; z-index: 2147482998; pointer-events: none; user-select: none; -webkit-user-select: none; touch-action: none; font: 600 14px system-ui, sans-serif; }
+#p2-touch[hidden] { display: none; }
+#p2-touch > * { position: absolute; pointer-events: auto; }
+.p2-b { width: 52px; height: 52px; border-radius: 50%; border: 1px solid rgba(255,255,255,.35); background: rgba(30,32,50,.45); color: #fff; font: inherit; font-size: 20px; padding: 0; touch-action: none; -webkit-tap-highlight-color: transparent; }
+.p2-b.on { background: rgba(120,140,255,.6); }
+.p2-sh { top: 64px; display: flex; gap: 8px; }
+.p2-sh .p2-b { width: 58px; height: 38px; border-radius: 10px; font-size: 14px; }
+.p2-l { left: 12px; }
+.p2-r { right: 12px; }
+.p2-dpad { left: 16px; bottom: 150px; width: 150px; height: 150px; }
+.p2-dpad .p2-b { position: absolute; border-radius: 10px; }
+.p2-dpad .u { left: 49px; top: 0; } .p2-dpad .d { left: 49px; bottom: 0; } .p2-dpad .l { left: 0; top: 49px; } .p2-dpad .r { right: 0; top: 49px; }
+.p2-face { right: 16px; bottom: 150px; width: 150px; height: 150px; }
+.p2-face .p2-b { position: absolute; }
+.p2-face .tri { left: 49px; top: 0; color: #4fd1b5; } .p2-face .cr { left: 49px; bottom: 0; color: #7ea6ff; } .p2-face .sq { left: 0; top: 49px; color: #ff8fd0; } .p2-face .ci { right: 0; top: 49px; color: #ff6b6b; }
+.p2-stick { left: 40px; bottom: 24px; width: 110px; height: 110px; border-radius: 50%; border: 1px solid rgba(255,255,255,.3); background: rgba(30,32,50,.35); touch-action: none; }
+.p2-stick i { position: absolute; left: 50%; top: 50%; width: 46px; height: 46px; margin: -23px 0 0 -23px; border-radius: 50%; background: rgba(200,205,230,.55); pointer-events: none; }
+.p2-rs { left: auto; right: 40px; }
+.p2-mid { left: 50%; bottom: 16px; transform: translateX(-50%); display: grid; grid-template-columns: auto auto; gap: 8px; }
+.p2-mid .sm { width: 72px; height: 30px; border-radius: 15px; font-size: 11px; }
+@media (orientation: landscape) and (max-height: 560px) {
+  .p2-dpad, .p2-face { bottom: 96px; transform: scale(.85); transform-origin: bottom center; }
+  .p2-stick { bottom: 8px; width: 90px; height: 90px; }
+  .p2-sh { top: 8px; }
+}
+
+/* Touch play: while the touch pad shows, the picture fills the tab like TST's fullscreen theatre,
+   the TV art and console/remote are hidden, and TST's own transport bar stays at the bottom. */
+body.p2-touch-on { overflow: hidden; }
+body.p2-touch-on .theatre:not(:fullscreen) {
+  position: fixed; inset: 0; z-index: 2147482990; width: 100vw; height: 100dvh; margin: 0; padding: 0;
+  max-width: none; background: #000; display: grid; grid-template-rows: minmax(0, 1fr);
+}
+body.p2-touch-on .theatre .tv,
+body.p2-touch-on .theatre:not(:fullscreen) .sill { display: none !important; }
+body.p2-touch-on .theatre:not(:fullscreen) .stage-box { grid-row: 1; }
+body.p2-touch-on .theatre:not(:fullscreen) :is(.transport, .drawer) {
+  position: absolute; left: 0; right: 0; padding-inline: 8px; background: var(--band, rgba(0,0,0,.7));
+}
+body.p2-touch-on .theatre:not(:fullscreen) .transport { bottom: 0; }
+body.p2-touch-on .theatre:not(:fullscreen) .drawer { bottom: var(--transport-h, 48px); max-height: calc(100dvh - 56px); overflow: auto; }
+body.p2-touch-on #p2-touch .p2-dpad, body.p2-touch-on #p2-touch .p2-face { bottom: calc(var(--transport-h, 48px) + 130px); }
+body.p2-touch-on #p2-touch .p2-stick { bottom: calc(var(--transport-h, 48px) + 12px); }
+body.p2-touch-on #p2-touch .p2-mid { bottom: calc(var(--transport-h, 48px) + 12px); }
+body.p2-touch-on #p2-touch .p2-sh { top: 56px; }
+body.p2-touch-on #p2-open { top: 8px; padding: 6px 12px; font-size: 13px; }
+@media (orientation: landscape) and (max-height: 560px) {
+  body.p2-touch-on #p2-touch .p2-dpad, body.p2-touch-on #p2-touch .p2-face { bottom: calc(var(--transport-h, 48px) + 96px); }
+  body.p2-touch-on #p2-touch .p2-stick { bottom: calc(var(--transport-h, 48px) + 4px); }
+  body.p2-touch-on #p2-touch .p2-sh { top: 8px; }
+}
+/* TST's console front and remote sit at the bottom centre: Select/Start/L3/R3 go to the top. */
+#p2-touch .p2-mid { top: 52px; bottom: auto !important; grid-template-columns: repeat(4, auto); gap: 6px; }
+#p2-touch .p2-mid .sm { width: 60px; height: 28px; }
+@media (orientation: landscape) and (max-height: 560px) {
+  #p2-touch .p2-mid { top: 50px; }
+  #p2-touch .p2-mid .sm { width: 52px; height: 26px; font-size: 10px; }
+}
