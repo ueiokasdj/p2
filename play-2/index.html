@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0d1a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Play-2</title>
+  <meta name="description" content="PS2 emulator in your browser (Play! compiled to WebAssembly). Games come from you or from GitHub releases, with touch and gamepad controls.">
+  <!-- Makes the page "cross-origin isolated" on hosts like GitHub Pages, which the multi-threaded emulator needs.
+       It installs a tiny service worker and reloads the page once. -->
+  <script src="coi-serviceworker.js"></script>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- ========== First-run welcome (shown once) ========== -->
+  <main id="firstRun" class="setup" hidden>
+    <header class="brand">
+      <img src="icon.svg" alt="" width="44" height="44">
+      <div>
+        <h1>Welcome to Play-2</h1>
+        <p>A PS2 emulator in your browser. Let's check that this browser can run it.</p>
+      </div>
+    </header>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Browser check</h2>
+        <span id="frCheckStatus" class="pill">Checking…</span>
+      </div>
+      <ul id="frChecks" class="checks"></ul>
+      <p class="hint small">No BIOS is needed: the emulator (Play!) has its own built-in PS2 BIOS, and it runs games from every region. You can still add your own BIOS in Settings for games that need its drivers.</p>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h2>Add your first game</h2></div>
+      <p class="hint">Pick a PS2 disc image from this device, or install one from a GitHub repository's releases. Games are kept in this browser, so you only add them once.</p>
+      <div class="row">
+        <button id="frAddGame" class="btn" type="button">Choose a game file</button>
+        <button id="frFromGh" class="btn ghost" type="button">Get games from a GitHub release</button>
+      </div>
+    </section>
+
+    <button id="frContinue" class="btn primary big" type="button">Continue</button>
+  </main>
+
+  <!-- ========== Main menu ========== -->
+  <main id="setup" class="setup" hidden>
+    <header class="brand">
+      <img src="icon.svg" alt="" width="44" height="44">
+      <div>
+        <h1>Play-2</h1>
+        <p>PS2 emulator in your browser. Your files stay on your own device.</p>
+      </div>
+    </header>
+
+    <p id="envError" class="error" role="alert" hidden></p>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab" type="button" role="tab" data-tab="games" aria-selected="true">Games</button>
+      <button class="tab" type="button" role="tab" data-tab="github" aria-selected="false">GitHub</button>
+      <button class="tab" type="button" role="tab" data-tab="settings" aria-selected="false">Settings</button>
+    </nav>
+
+    <!-- ----- Games tab ----- -->
+    <div class="stack" data-panel="games">
+      <section id="librarySection" class="card" hidden>
+        <div class="card-head">
+          <h2>Saved games</h2>
+          <span id="storageInfo" class="pill"></span>
+        </div>
+        <p class="hint small">Tap a game to open it, then press Play.</p>
+        <ul id="library" class="library"></ul>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Add from this device</h2>
+          <span id="gameStatus" class="pill">Nothing selected</span>
+        </div>
+        <p class="hint">Formats: <code>.iso</code>, <code>.cso</code>, <code>.chd</code>, <code>.isz</code>, a raw <code>.bin</code> (or a <code>.cue</code> with its one <code>.bin</code>), or a homebrew <code>.elf</code>. <code>.chd</code> and <code>.cso</code> are compressed and take the least space.</p>
+        <label class="btn">
+          <input id="gameInput" type="file" multiple accept=".iso,.cso,.chd,.isz,.bin,.img,.cue,.elf,.ISO,.CSO,.CHD,.ISZ,.BIN,.IMG,.CUE,.ELF">
+          Choose game file
+        </label>
+        <ul id="gameFiles" class="files"></ul>
+        <p id="gameRegion" class="hint small" hidden></p>
+        <label class="check">
+          <input id="saveToLibrary" type="checkbox" checked>
+          <span>Keep this game in "Saved games" so next time you can just tap it, without choosing the file again. The game is copied into browser storage, so it needs as much space as the game file.</span>
+        </label>
+      </section>
+
+      <button id="startBtn" class="btn primary big" type="button" disabled>Start playing</button>
+      <p id="setupError" class="error" role="alert" hidden></p>
+    </div>
+
+    <!-- ----- GitHub tab ----- -->
+    <div class="stack" data-panel="github" hidden>
+      <section class="card">
+        <div class="card-head">
+          <h2>Find games on GitHub</h2>
+          <span id="ghStatus" class="pill">No repo yet</span>
+        </div>
+        <p class="hint">Paste a GitHub repository (<code>owner/repo</code> or its URL). Play-2 searches every release for PS2 games (<code>.iso</code>, <code>.cso</code>, <code>.chd</code>, <code>.isz</code>, <code>.bin</code>, <code>.elf</code>, a <code>.zip</code>, or a file split into <code>.001</code>, <code>.002</code>… parts). Only use repos that legally host the files.</p>
+        <div class="row nowrap">
+          <input id="ghRepo" class="input" type="text" placeholder="owner/repo or https://github.com/owner/repo" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button id="ghSearch" class="btn primary" type="button">Search</button>
+        </div>
+        <p class="hint small">GitHub allows about 60 searches per hour without a token (add one in Settings). Web pages can't download GitHub release files directly, so installs go through a download proxy (Settings, a default is set). If a download fails, the row shows download links and an "Add downloaded file(s)" button. GitHub release files are limited to 2 GB each, so big DVD games are usually shared as CHD/CSO or split into parts.</p>
+      </section>
+      <p id="ghError" class="error" role="alert" hidden></p>
+      <div id="ghResults" class="stack"></div>
+    </div>
+
+    <!-- ----- Settings tab ----- -->
+    <div class="stack" data-panel="settings" hidden>
+      <section class="card">
+        <div class="card-head">
+          <h2>Memory cards</h2>
+          <span id="mcStatus" class="pill">Empty</span>
+        </div>
+        <p class="hint">Game saves go to two virtual memory cards, shared by all games like on a real PS2. They are saved in this browser every minute, when you leave the tab and when you exit a game. Export them to keep a backup or move them to another device.</p>
+        <div class="row">
+          <button id="mcExport" class="btn" type="button">Export (.zip)</button>
+          <label class="btn ghost">
+            <input id="mcImport" type="file" accept=".zip,application/zip" hidden>
+            Import .zip
+          </label>
+          <button id="mcClear" class="btn ghost danger" type="button">Erase</button>
+        </div>
+        <p id="mcError" class="error" role="alert" hidden></p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>GitHub token (optional)</h2>
+          <span id="tokenStatus" class="pill">Not set</span>
+        </div>
+        <p class="hint">Raises the GitHub API limit from 60 to 5,000 requests per hour and lets you use private repos you can access. It is stored only in this browser and sent only to GitHub (and to your download proxy for private files).</p>
+        <div class="row nowrap">
+          <input id="tokenInput" class="input" type="password" placeholder="ghp_… or github_pat_…" autocomplete="off" spellcheck="false">
+          <button id="tokenSave" class="btn" type="button">Save</button>
+          <button id="tokenClear" class="btn ghost" type="button" hidden>Remove</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Download proxy (optional)</h2>
+          <span id="proxyStatus" class="pill">Not set</span>
+        </div>
+        <p class="hint">GitHub does not let web pages download release files directly (the file host sends no CORS headers), so GitHub installs go through a small proxy. A default one is already set. To use your own (for example a free Cloudflare Worker, code in the README), enter its address with <code>{url}</code> where the file address goes, e.g. <code>https://your-worker.workers.dev/?url={url}</code>, and press Save. Saving an empty box turns the proxy off; then you can still download a file yourself and add it by hand.</p>
+        <div class="row nowrap">
+          <input id="proxyInput" class="input" type="text" placeholder="https://your-worker.workers.dev/?url={url}" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button id="proxySave" class="btn" type="button">Save</button>
+          <button id="proxyReset" class="btn ghost" type="button" hidden>Use default</button>
+        </div>
+        <p id="proxyError" class="error" role="alert" hidden></p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>PS2 BIOS (optional)</h2>
+          <span id="biosStatus" class="pill">Built-in</span>
+        </div>
+        <p class="hint">Play! always uses its own built-in BIOS to run the PS2 system. Some games also load sound, input or other drivers from the console's BIOS chip (they show up as <code>rom0:</code> modules, e.g. <code>rom0:LIBSD</code>); the built-in BIOS only has some of them. Add a BIOS dump from your own PS2 (usually a 4 MB <code>.bin</code>, e.g. <code>SCPH-39001.bin</code>) and its drivers are given to those games. Stored only in this browser.</p>
+        <div class="row">
+          <label class="btn">
+            <input id="biosInput" type="file" accept=".bin,.BIN,.rom,.ROM,.rom0,.ROM0" hidden>
+            Add BIOS file
+          </label>
+          <button id="biosRemove" class="btn ghost danger" type="button" hidden>Remove</button>
+        </div>
+        <label class="check">
+          <input id="biosOn" type="checkbox" checked>
+          <span>Use this BIOS's drivers in games</span>
+        </label>
+        <p class="hint small">A BIOS can also be installed from the GitHub tab: a 4 MB <code>.bin</code> release file named like a BIOS (scph…, bios…) is offered as a BIOS. It can't fix every game: graphics glitches come from the emulator, not the BIOS.</p>
+        <p id="biosError" class="error" role="alert" hidden></p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Performance</h2>
+        </div>
+        <p class="hint">For slow devices (Chromebooks, older phones). Lowering the PS2 CPU speed makes the emulator do less work every frame, so the game uses less of your device's processor. Many games still run fine at 75%; some slow down or glitch, then go back to 100%.</p>
+        <label class="field">
+          <span>PS2 CPU speed</span>
+          <select id="eeSpeed" class="input">
+            <option value="100">100% (normal)</option>
+            <option value="85">85%</option>
+            <option value="75">75% (lighter)</option>
+            <option value="60">60% (lightest)</option>
+          </select>
+        </label>
+        <p class="hint small">Applies right away, even during a game. If a game freezes, set this back to 100% first: games time their loading and menus by the PS2's clock.</p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Compatibility</h2>
+        </div>
+        <label class="check">
+          <input id="fbWriteback" type="checkbox" checked>
+          <span>Accurate render-to-texture: copy what the game draws back into PS2 video memory when the game reads it (fixes black, missing or scrambled tiles in intros, menus and effects)</span>
+        </label>
+        <p class="hint small">On by default. Turn it off only if a game runs too slowly and looks fine without it. Applies right away. Per-game fixes from Play!'s list (47 games) are applied automatically.</p>
+      </section>
+
+      <details class="card keys">
+        <summary>Keyboard &amp; gamepad controls</summary>
+        <label class="check">
+          <input id="wasd" type="checkbox">
+          <span>Use WASD for the D-pad instead of the arrow keys (the arrow keys then move the left stick, and the other buttons move to the right hand, see below). Works right away, even during a game.</span>
+        </label>
+        <table id="keyTable"></table>
+        <p class="hint small">USB/Bluetooth gamepads (including on Android phones) are read through the Gamepad API and mapped to the buttons above. Press any button on the gamepad after the game starts. The analog sticks are digital in this emulator build (full tilt in 8 directions).</p>
+      </details>
+
+      <details class="card keys">
+        <summary>About this emulator</summary>
+        <p class="hint">Play-2 runs <a href="https://github.com/jpd002/Play-" target="_blank" rel="noopener">Play!</a> by Jean-Philip Desjardins (BSD 2-Clause licence), compiled to WebAssembly with small additions for pause and save states. The browser version of Play! is experimental: many games run slowly or not at all, and a recent desktop Chrome, Edge or Firefox gives the best results. The page needs to be "cross-origin isolated" for the emulator's threads; on GitHub Pages the included service worker takes care of that.</p>
+        <ul id="envList" class="checks"></ul>
+      </details>
+    </div>
+
+    <footer class="foot">
+      Powered by <a href="https://purei.org" target="_blank" rel="noopener">Play!</a> (WebAssembly build). No BIOS or games are included.
+    </footer>
+  </main>
+
+  <!-- ========== Game sheet (tap a saved game) ========== -->
+  <div id="sheet" class="sheet" hidden>
+    <div class="sheet-card" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+      <h2 id="sheetTitle"></h2>
+      <p id="sheetMeta" class="hint"></p>
+      <p id="sheetRegion" class="hint"></p>
+      <ul id="sheetFiles" class="files"></ul>
+      <button id="sheetPlay" class="btn primary big" type="button">▶ Play</button>
+      <div class="row">
+        <button id="sheetDelete" class="btn ghost danger" type="button">Delete from cache</button>
+        <button id="sheetClose" class="btn ghost" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========== Player ========== -->
+  <div id="player" class="player" hidden>
+    <div class="topbar">
+      <span id="gameTitle" class="title"></span>
+      <span id="fps" class="fps"></span>
+      <button id="menuBtn" class="icon-btn" type="button" aria-label="Menu" aria-expanded="false">☰</button>
+    </div>
+
+    <div id="menu" class="menu" hidden>
+      <button type="button" data-cmd="save">💾 Save state</button>
+      <button type="button" data-cmd="load">📂 Load state</button>
+      <button type="button" data-cmd="pause">⏸ Pause</button>
+      <button type="button" data-cmd="reset">↺ Reset</button>
+      <button type="button" data-cmd="fullscreen">⛶ Fullscreen</button>
+      <button type="button" data-cmd="pad">🎮 Hide controls</button>
+      <button type="button" data-cmd="exit" class="danger">✕ Exit</button>
+    </div>
+
+    <div id="screen" class="screen">
+      <!-- Play! draws into the canvas with this id (640×480, scaled with CSS). -->
+      <canvas id="outputCanvas" width="640" height="480" tabindex="-1"></canvas>
+      <div id="loading" class="loading">
+        <div class="spinner"></div>
+        <p id="loadingText">Loading…</p>
+      </div>
+    </div>
+
+    <!-- Touch controls. data-btn = PS2 button, data-stick = analog stick (l / r). -->
+    <div id="pad" class="pad">
+      <div class="shoulders left">
+        <div class="sbtn" data-btn="l2">L2</div>
+        <div class="sbtn" data-btn="l1">L1</div>
+      </div>
+      <div class="shoulders right">
+        <div class="sbtn" data-btn="r1">R1</div>
+        <div class="sbtn" data-btn="r2">R2</div>
+      </div>
+
+      <div id="dpad" class="dpad" data-dpad>
+        <span class="arm up"></span><span class="arm down"></span>
+        <span class="arm left"></span><span class="arm right"></span>
+        <span class="hub"></span>
+      </div>
+
+      <div class="face">
+        <div class="fbtn tri" data-btn="triangle">△</div>
+        <div class="fbtn sq" data-btn="square">□</div>
+        <div class="fbtn ci" data-btn="circle">○</div>
+        <div class="fbtn cr" data-btn="cross">✕</div>
+      </div>
+
+      <div class="stick left" data-stick="l"><span class="knob"></span></div>
+      <div class="stick right" data-stick="r"><span class="knob"></span></div>
+
+      <div class="mid">
+        <div class="mbtn" data-btn="l3">L3</div>
+        <div class="mbtn" data-btn="select">SELECT</div>
+        <div class="mbtn" data-btn="start">START</div>
+        <div class="mbtn" data-btn="r3">R3</div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="status" hidden></div>
+  </div>
+
+  <input id="frGameInput" type="file" hidden multiple accept=".iso,.cso,.chd,.isz,.bin,.img,.cue,.elf,.ISO,.CSO,.CHD,.ISZ,.BIN,.IMG,.CUE,.ELF">
+  <script type="module" src="app.js"></script>
+</body>
+</html>

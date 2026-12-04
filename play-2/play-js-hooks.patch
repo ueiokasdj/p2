@@ -1,0 +1,1343 @@
+diff --git a/Source/CMakeLists.txt b/Source/CMakeLists.txt
+index 0eb6a2eb..e273ae9a 100644
+--- a/Source/CMakeLists.txt
++++ b/Source/CMakeLists.txt
+@@ -135,7 +135,7 @@ if(NOT TARGET libchdr)
+ endif()
+ list(APPEND PROJECT_LIBS chdr-static)
+ 
+-if(NOT (TARGET_PLATFORM_ANDROID OR TARGET_PLATFORM_IOS))
++if(NOT (TARGET_PLATFORM_ANDROID OR TARGET_PLATFORM_IOS OR PLAY_JS_SINGLE_THREAD))
+ 	set(THREADS_PREFER_PTHREAD_FLAG ON)
+ 	find_package(Threads REQUIRED)
+ 	list(APPEND PROJECT_LIBS Threads::Threads)
+diff --git a/Source/MailBox.cpp b/Source/MailBox.cpp
+index b9c9498b..f3cff911 100644
+--- a/Source/MailBox.cpp
++++ b/Source/MailBox.cpp
+@@ -1,5 +1,9 @@
+ #include "MailBox.h"
+ 
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++#define PLAY_SINGLE_THREAD
++#endif
++
+ bool CMailBox::IsPending() const
+ {
+ 	return m_calls.size() != 0;
+@@ -7,6 +11,9 @@ bool CMailBox::IsPending() const
+ 
+ void CMailBox::WaitForCall()
+ {
++#ifdef PLAY_SINGLE_THREAD
++	return;
++#endif
+ 	std::unique_lock callLock(m_callMutex);
+ 	while(!IsPending())
+ 	{
+@@ -16,6 +23,9 @@ void CMailBox::WaitForCall()
+ 
+ void CMailBox::WaitForCall(unsigned int timeOut)
+ {
++#ifdef PLAY_SINGLE_THREAD
++	return;
++#endif
+ 	std::unique_lock callLock(m_callMutex);
+ 	if(IsPending()) return;
+ 	m_waitCondition.wait_for(callLock, std::chrono::milliseconds(timeOut));
+@@ -28,6 +38,12 @@ void CMailBox::FlushCalls()
+ 
+ void CMailBox::SendCall(const FunctionType& function, bool waitForCompletion)
+ {
++#ifdef PLAY_SINGLE_THREAD
++	//Single-threaded web build: the receiver runs on this same thread, so run the call now (in order).
++	while(IsPending()) ReceiveCall();
++	function();
++	return;
++#endif
+ 	std::future<void> future;
+ 
+ 	{
+@@ -54,6 +70,11 @@ void CMailBox::SendCall(const FunctionType& function, bool waitForCompletion)
+ 
+ void CMailBox::SendCall(FunctionType&& function)
+ {
++#ifdef PLAY_SINGLE_THREAD
++	while(IsPending()) ReceiveCall();
++	function();
++	return;
++#endif
+ 	{
+ 		MESSAGE message;
+ 		message.function = std::move(function);
+diff --git a/Source/PS2VM.cpp b/Source/PS2VM.cpp
+index 5c8ded91..08dd6c35 100644
+--- a/Source/PS2VM.cpp
++++ b/Source/PS2VM.cpp
+@@ -39,6 +39,11 @@
+ 
+ #define THREAD_NAME ("PS2VM Thread")
+ 
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++#define PLAY_SINGLE_THREAD
++#endif
++
++
+ #define STATE_VM_TIMING_XML ("vm_timing.xml")
+ #define STATE_VM_TIMING_VBLANK_TICKS ("vblankTicks")
+ #define STATE_VM_TIMING_IN_VBLANK ("inVblank")
+@@ -240,7 +245,7 @@ void CPS2VM::ReloadFrameRateLimit()
+ 	m_frameLimiter.SetFrameRate(limitFrameRate ? vRefreshRate : 0);
+ 
+ 	//At 1x scale, IOP runs 8 times slower than EE
+-	uint32 eeFreqScaled = PS2::EE_CLOCK_FREQ * m_eeFreqScaleNumerator / m_eeFreqScaleDenominator;
++	uint32 eeFreqScaled = static_cast<uint32>(static_cast<uint64>(PS2::EE_CLOCK_FREQ) * m_eeFreqScaleNumerator / m_eeFreqScaleDenominator);
+ 	m_iopTickStep = (m_eeTickStep / 8) * m_eeFreqScaleDenominator / m_eeFreqScaleNumerator;
+ 
+ 	m_hblankTicksTotal = eeFreqScaled / hRefreshRate;
+@@ -324,14 +329,18 @@ void CPS2VM::Reset(uint32 eeRamSize, uint32 iopRamSize)
+ void CPS2VM::Initialize()
+ {
+ 	m_nEnd = false;
++#ifdef PLAY_SINGLE_THREAD
++	EmuThreadInit();
++#else
+ 	m_thread = std::thread([&]() { EmuThread(); });
+ 	Framework::ThreadUtils::SetThreadName(m_thread, THREAD_NAME);
++#endif
+ }
+ 
+ void CPS2VM::Destroy()
+ {
+ 	m_mailBox.SendCall(std::bind(&CPS2VM::DestroyImpl, this));
+-	m_thread.join();
++	if(m_thread.joinable()) m_thread.join();
+ 	DestroyVM();
+ }
+ 
+@@ -894,7 +903,7 @@ void CPS2VM::OnCrtModeChange()
+ 	ReloadFrameRateLimit();
+ }
+ 
+-void CPS2VM::EmuThread()
++void CPS2VM::EmuThreadInit()
+ {
+ 	CreateVM();
+ 	fesetround(FE_TOWARDZERO);
+@@ -909,104 +918,139 @@ void CPS2VM::EmuThread()
+ #endif
+ 	static_cast<CEeExecutor*>(m_ee->m_EE.m_executor.get())->AddExceptionHandler();
+ 	m_frameLimiter.BeginFrame();
+-	while(1)
++}
++
++//Runs one iteration of the emulation loop. Returns true when a new frame started (or the VM ended/paused).
++bool CPS2VM::EmuStep()
++{
++	bool newFrame = false;
++
++	while(m_mailBox.IsPending())
+ 	{
+-		while(m_mailBox.IsPending())
+-		{
+-			m_mailBox.ReceiveCall();
+-		}
+-		if(m_nEnd) break;
+-		if(m_nStatus == PAUSED)
++		m_mailBox.ReceiveCall();
++	}
++	if(m_nEnd) return false;
++	if(m_nStatus == PAUSED)
++	{
++#ifndef PLAY_SINGLE_THREAD
++		std::this_thread::sleep_for(std::chrono::milliseconds(100));
++#endif
++		return false;
++	}
++	if(m_nStatus == RUNNING)
++	{
++		if(m_spuUpdateTicks <= 0)
+ 		{
+-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
++			UpdateSpu();
++			m_spuUpdateTicks += m_spuUpdateTicksTotal;
+ 		}
+-		if(m_nStatus == RUNNING)
++
+ 		{
+-			if(m_spuUpdateTicks <= 0)
++			if(m_hblankTicks <= 0)
+ 			{
+-				UpdateSpu();
+-				m_spuUpdateTicks += m_spuUpdateTicksTotal;
++				m_hblankTicks += m_hblankTicksTotal;
++				if(m_ee->m_gs)
++				{
++					m_ee->m_gs->SetHBlank();
++				}
+ 			}
+ 
++			//Check vblank stuff
++			if(m_vblankTicks <= 0)
+ 			{
+-				if(m_hblankTicks <= 0)
++				m_inVblank = !m_inVblank;
++				if(m_inVblank)
+ 				{
+-					m_hblankTicks += m_hblankTicksTotal;
+-					if(m_ee->m_gs)
+-					{
+-						m_ee->m_gs->SetHBlank();
+-					}
+-				}
++					m_vblankTicks += m_vblankTicksTotal;
++					m_ee->NotifyVBlankStart();
++					m_iop->NotifyVBlankStart();
+ 
+-				//Check vblank stuff
+-				if(m_vblankTicks <= 0)
+-				{
+-					m_inVblank = !m_inVblank;
+-					if(m_inVblank)
++					if(m_ee->m_gs != NULL)
+ 					{
+-						m_vblankTicks += m_vblankTicksTotal;
+-						m_ee->NotifyVBlankStart();
+-						m_iop->NotifyVBlankStart();
+-
+-						if(m_ee->m_gs != NULL)
+-						{
+ #ifdef PROFILE
+-							CProfilerZone profilerZone(m_gsSyncProfilerZone);
++						CProfilerZone profilerZone(m_gsSyncProfilerZone);
+ #endif
+-							m_ee->m_gs->SetVBlank();
+-						}
++						m_ee->m_gs->SetVBlank();
++					}
+ 
+-						if(m_pad != NULL)
+-						{
+-							m_pad->Update(m_ee->m_ram);
+-						}
++					if(m_pad != NULL)
++					{
++						m_pad->Update(m_ee->m_ram);
++					}
+ #ifdef PROFILE
+-						//Finish up profile
+-						CProfiler::GetInstance().CountCurrentZone();
++					//Finish up profile
++					CProfiler::GetInstance().CountCurrentZone();
+ #endif
+-						OnNewFrame();
++					OnNewFrame();
++					newFrame = true;
+ #ifdef PROFILE
+-						CProfiler::GetInstance().Reset();
++					CProfiler::GetInstance().Reset();
+ #endif
+-						m_cpuUtilisation = CPU_UTILISATION_INFO();
+-					}
+-					else
++					m_cpuUtilisation = CPU_UTILISATION_INFO();
++				}
++				else
++				{
++					m_vblankTicks += m_onScreenTicksTotal;
++					m_ee->NotifyVBlankEnd();
++					m_iop->NotifyVBlankEnd();
++					if(m_ee->m_gs != NULL)
+ 					{
+-						m_vblankTicks += m_onScreenTicksTotal;
+-						m_ee->NotifyVBlankEnd();
+-						m_iop->NotifyVBlankEnd();
+-						if(m_ee->m_gs != NULL)
+-						{
+-							m_ee->m_gs->ResetVBlank();
+-						}
+-						m_frameLimiter.EndFrame();
+-						m_frameLimiter.BeginFrame();
++						m_ee->m_gs->ResetVBlank();
+ 					}
++#ifndef PLAY_SINGLE_THREAD
++					m_frameLimiter.EndFrame();
++					m_frameLimiter.BeginFrame();
++#endif
+ 				}
++			}
+ 
+-				m_eeExecutionTicks += m_eeTickStep;
+-				m_iopExecutionTicks += m_iopTickStep;
++			m_eeExecutionTicks += m_eeTickStep;
++			m_iopExecutionTicks += m_iopTickStep;
+ 
+-				UpdateEe();
+-				UpdateIop();
+-			}
++			UpdateEe();
++			UpdateIop();
++		}
+ #ifdef DEBUGGER_INCLUDED
+-			if(
+-			    m_ee->m_EE.m_executor->MustBreak() ||
+-			    m_iop->m_cpu.m_executor->MustBreak() ||
+-			    m_ee->m_VU1.m_executor->MustBreak() ||
+-			    m_singleStepEe || m_singleStepIop || m_singleStepVu0 || m_singleStepVu1)
+-			{
+-				m_nStatus = PAUSED;
+-				m_singleStepEe = false;
+-				m_singleStepIop = false;
+-				m_singleStepVu0 = false;
+-				m_singleStepVu1 = false;
+-				OnRunningStateChange();
+-				OnMachineStateChange();
+-			}
++		if(
++		    m_ee->m_EE.m_executor->MustBreak() ||
++		    m_iop->m_cpu.m_executor->MustBreak() ||
++		    m_ee->m_VU1.m_executor->MustBreak() ||
++		    m_singleStepEe || m_singleStepIop || m_singleStepVu0 || m_singleStepVu1)
++		{
++			m_nStatus = PAUSED;
++			m_singleStepEe = false;
++			m_singleStepIop = false;
++			m_singleStepVu0 = false;
++			m_singleStepVu1 = false;
++			OnRunningStateChange();
++			OnMachineStateChange();
++		}
+ #endif
++	}
++		return newFrame;
++}
++
++bool CPS2VM::StepFrame(int maxSteps)
++{
++	for(int i = 0; i < maxSteps; i++)
++	{
++		if(m_nEnd || m_nStatus != RUNNING)
++		{
++			while(m_mailBox.IsPending()) m_mailBox.ReceiveCall();
++			return false;
+ 		}
++		if(EmuStep()) return true;
++	}
++	return false;
++}
++
++void CPS2VM::EmuThread()
++{
++	EmuThreadInit();
++	while(1)
++	{
++		EmuStep();
++		if(m_nEnd) break;
+ 	}
+ 	static_cast<CEeExecutor*>(m_ee->m_EE.m_executor.get())->RemoveExceptionHandler();
+ #ifdef __ANDROID__
+diff --git a/Source/PS2VM.h b/Source/PS2VM.h
+index c4f8be0c..87343a69 100644
+--- a/Source/PS2VM.h
++++ b/Source/PS2VM.h
+@@ -38,6 +38,8 @@ public:
+ 	virtual ~CPS2VM() = default;
+ 
+ 	void Initialize();
++	//Single-threaded web build: runs the emulator until the next frame (or maxSteps), returns true if a frame was produced.
++	bool StepFrame(int maxSteps = 200000);
+ 	void Destroy();
+ 
+ 	void StepEe();
+@@ -149,6 +151,8 @@ private:
+ 	void RegisterModulesInPadHandler();
+ 
+ 	void EmuThread();
++	void EmuThreadInit();
++	bool EmuStep();
+ 
+ 	std::thread m_thread;
+ 	STATUS m_nStatus = PAUSED;
+diff --git a/Source/Ps2Const.h b/Source/Ps2Const.h
+index 1cacaf90..7090f837 100644
+--- a/Source/Ps2Const.h
++++ b/Source/Ps2Const.h
+@@ -5,7 +5,12 @@ namespace PS2
+ {
+ 	enum
+ 	{
++#ifdef __EMSCRIPTEN__
++		//Web builds: 32 MB like a retail PS2 (64 MB is only for arcade boards), saves 32 MB of memory.
++		EE_RAM_SIZE = 0x02000000,
++#else
+ 		EE_RAM_SIZE = 0x04000000,
++#endif
+ 		EE_BASE_RAM_SIZE = 0x02000000,
+ 		EE_EXT_RAM_SIZE = 0x04000000,
+ 	};
+@@ -44,7 +49,12 @@ namespace PS2
+ 
+ 	enum
+ 	{
++#ifdef __EMSCRIPTEN__
++		//Web builds: 2 MB like a retail PS2 (4 MB is only for arcade boards).
++		IOP_RAM_SIZE = 0x00200000,
++#else
+ 		IOP_RAM_SIZE = 0x00400000,
++#endif
+ 		IOP_BASE_RAM_SIZE = 0x00200000,
+ 		IOP_EXT_RAM_SIZE = 0x00400000,
+ 	};
+diff --git a/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp b/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
+index 7eb9460f..83d5dc74 100644
+--- a/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
++++ b/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
+@@ -2,6 +2,8 @@
+ #include <assert.h>
+ #include <cstring>
+ #include <math.h>
++#include <vector>
++#include <algorithm>
+ 
+ #include "AppConfig.h"
+ #include "../GsPixelFormats.h"
+@@ -123,6 +125,8 @@ void CGSH_OpenGL::ResetImpl()
+ 	m_primitiveType = PRIM_INVALID;
+ 	m_pendingPrim = false;
+ 	m_pendingPrimValue = 0;
++	m_drawFramebuffer.reset();
++	m_writebackCount = 0;
+ }
+ 
+ void CGSH_OpenGL::MarkNewFrame()
+@@ -136,6 +140,7 @@ void CGSH_OpenGL::MarkNewFrame()
+ void CGSH_OpenGL::FlipImpl(const DISPLAY_INFO& dispInfo)
+ {
+ 	FlushVertexBuffer();
++	m_writebackCount = 0;
+ 	m_renderState.isValid = false;
+ 	m_validGlState = 0;
+ 
+@@ -1067,6 +1072,12 @@ void CGSH_OpenGL::SetupFramebuffer(uint64 frameReg, uint64 zbufReg, uint64 sciss
+ 	m_renderState.scissorWidth = scissor.scax1 - scissor.scax0 + 1;
+ 	m_renderState.scissorHeight = scissor.scay1 - scissor.scay0 + 1;
+ 	m_validGlState &= ~GLSTATE_SCISSOR;
++
++	m_drawFramebuffer = framebuffer;
++	m_drawRect[0] = scissor.scax0;
++	m_drawRect[1] = scissor.scay0;
++	m_drawRect[2] = scissor.scax1 + 1;
++	m_drawRect[3] = scissor.scay1 + 1;
+ }
+ 
+ void CGSH_OpenGL::SetupFogColor(uint64 fogColReg)
+@@ -1712,6 +1723,12 @@ void CGSH_OpenGL::FlushVertexBuffer()
+ 
+ 	assert(m_renderState.isValid == true);
+ 
++	if(g_framebufferWriteback && m_drawFramebuffer &&
++	   (m_renderState.colorMaskR || m_renderState.colorMaskG || m_renderState.colorMaskB || m_renderState.colorMaskA))
++	{
++		MarkFramebufferDrawn(m_drawFramebuffer, m_drawRect[0], m_drawRect[1], m_drawRect[2], m_drawRect[3]);
++	}
++
+ 	auto shader = GetShaderFromCaps(m_renderState.shaderCaps);
+ 	if(*shader != m_renderState.shaderHandle)
+ 	{
+@@ -2178,6 +2195,49 @@ void CGSH_OpenGL::ProcessLocalToHostTransfer()
+ 
+ void CGSH_OpenGL::ProcessLocalToLocalTransfer()
+ {
++	if(g_framebufferWriteback)
++	{
++		//Play-2: GS RAM already holds what was drawn (SyncRamWithRenderTargets ran for both ranges),
++		//so the copy is done in RAM for any format, size and position. A same-format, same-position
++		//copy between two framebuffers stays on the GPU (faster).
++		auto bltBuf = make_convertible<BITBLTBUF>(m_nReg[GS_REG_BITBLTBUF]);
++		auto trxPos = make_convertible<TRXPOS>(m_nReg[GS_REG_TRXPOS]);
++		auto trxReg = make_convertible<TRXREG>(m_nReg[GS_REG_TRXREG]);
++		FramebufferPtr srcFb, dstFb;
++		for(const auto& fb : m_framebuffers)
++		{
++			if(!srcFb && fb->m_basePtr == bltBuf.GetSrcPtr() && fb->m_width == bltBuf.GetSrcWidth() && fb->m_psm == bltBuf.nSrcPsm) srcFb = fb;
++			if(!dstFb && fb->m_basePtr == bltBuf.GetDstPtr() && fb->m_width == bltBuf.GetDstWidth() && fb->m_psm == bltBuf.nDstPsm) dstFb = fb;
++		}
++		FlushVertexBuffer();
++		m_renderState.isValid = false;
++		if(srcFb && dstFb && (srcFb != dstFb) && (srcFb->m_psm == dstFb->m_psm) &&
++		   (trxPos.nSSAX == trxPos.nDSAX) && (trxPos.nSSAY == trxPos.nDSAY) &&
++		   ((trxPos.nSSAX + trxReg.nRRW) <= srcFb->m_width) && ((trxPos.nSSAY + trxReg.nRRH) <= srcFb->m_height))
++		{
++			CommitFramebufferDirtyPages(srcFb, 0, srcFb->m_height);
++			CommitFramebufferDirtyPages(dstFb, 0, dstFb->m_height);
++			if(m_multisampleEnabled)
++			{
++				ResolveFramebufferMultisample(srcFb, m_fbScale);
++			}
++			glBindFramebuffer(GL_FRAMEBUFFER, dstFb->m_framebuffer);
++			glBindFramebuffer(GL_READ_FRAMEBUFFER, m_multisampleEnabled ? srcFb->m_resolveFramebuffer : srcFb->m_framebuffer);
++			uint32 x0 = trxPos.nSSAX * m_fbScale, y0 = trxPos.nSSAY * m_fbScale;
++			uint32 x1 = (trxPos.nSSAX + trxReg.nRRW) * m_fbScale, y1 = (trxPos.nSSAY + trxReg.nRRH) * m_fbScale;
++			glDisable(GL_SCISSOR_TEST);
++			glBlitFramebuffer(x0, y0, x1, y1, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++			CHECKGLERROR();
++			glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
++			m_validGlState &= ~(GLSTATE_FRAMEBUFFER | GLSTATE_SCISSOR);
++			dstFb->m_resolveNeeded = true;
++			MarkFramebufferDrawn(dstFb, trxPos.nDSAX, trxPos.nDSAY, trxPos.nDSAX + trxReg.nRRW, trxPos.nDSAY + trxReg.nRRH);
++			return;
++		}
++		CopyLocalToLocalInRam();
++		return;
++	}
++
+ 	auto bltBuf = make_convertible<BITBLTBUF>(m_nReg[GS_REG_BITBLTBUF]);
+ 	auto srcFramebufferIterator = std::find_if(m_framebuffers.begin(), m_framebuffers.end(),
+ 	                                           [&](const FramebufferPtr& framebuffer) {
+@@ -2643,3 +2703,344 @@ CGSH_OpenGL::CDepthbuffer::CDepthbuffer(uint32 basePtr, uint32 width, uint32 hei
+ 	}
+ 	CHECKGLERROR();
+ }
++
++/////////////////////////////////////////////////////////////
++// Play-2: framebuffer write-back
++//
++// Upstream keeps what is drawn on the GPU only in GL framebuffers. When a game later reads that
++// memory in a way that doesn't match a framebuffer exactly (another buffer width, a block offset,
++// another pixel format, a CLUT, a local-to-local copy, a read back to the EE), the GS RAM copy is
++// stale and the result is black or scrambled tiles. Here the drawn area is copied back to GS RAM
++// (glReadPixels + swizzle) right before such a read.
++/////////////////////////////////////////////////////////////
++
++bool CGSH_OpenGL::g_framebufferWriteback = true;
++
++std::pair<uint32, uint32> CGSH_OpenGL::GetRectRange(uint32 basePtr, uint32 bufWidth, uint32 psm, uint32 y0, uint32 y1)
++{
++	auto pageSize = CGsPixelFormats::GetPsmPageSize(psm);
++	uint32 pitch = std::max<uint32>(1, (bufWidth + pageSize.first - 1) / pageSize.first);
++	if(y1 <= y0) y1 = y0 + 1;
++	uint32 py0 = y0 / pageSize.second;
++	uint32 py1 = (y1 + pageSize.second - 1) / pageSize.second;
++	return std::make_pair(basePtr + (py0 * pitch * CGsPixelFormats::PAGESIZE), (py1 - py0) * pitch * CGsPixelFormats::PAGESIZE);
++}
++
++void CGSH_OpenGL::MarkFramebufferDrawn(const FramebufferPtr& framebuffer, uint32 x0, uint32 y0, uint32 x1, uint32 y1)
++{
++	x1 = std::min(x1, framebuffer->m_width);
++	y1 = std::min(y1, framebuffer->m_height);
++	if((x0 >= x1) || (y0 >= y1)) return;
++	if(!framebuffer->m_ramStale)
++	{
++		framebuffer->m_ramStale = true;
++		framebuffer->m_drawX0 = x0;
++		framebuffer->m_drawY0 = y0;
++		framebuffer->m_drawX1 = x1;
++		framebuffer->m_drawY1 = y1;
++	}
++	else
++	{
++		framebuffer->m_drawX0 = std::min(framebuffer->m_drawX0, x0);
++		framebuffer->m_drawY0 = std::min(framebuffer->m_drawY0, y0);
++		framebuffer->m_drawX1 = std::max(framebuffer->m_drawX1, x1);
++		framebuffer->m_drawY1 = std::max(framebuffer->m_drawY1, y1);
++	}
++}
++
++void CGSH_OpenGL::SyncRamWithRenderTargets(uint32 address, uint32 size)
++{
++	if(!g_framebufferWriteback || (size == 0)) return;
++	//Copy: write-back can't add or remove framebuffers, but keep the loop independent of that.
++	auto framebuffers = m_framebuffers;
++	for(const auto& framebuffer : framebuffers)
++	{
++		if(!framebuffer->m_ramStale) continue;
++		auto [fbAddress, fbSize] = GetRectRange(framebuffer->m_basePtr, framebuffer->m_width, framebuffer->m_psm,
++		                                        framebuffer->m_drawY0, framebuffer->m_drawY1);
++		bool overlaps = (address < (fbAddress + fbSize)) && (fbAddress < (address + size));
++		if(!overlaps) continue;
++		WriteBackFramebuffer(framebuffer);
++	}
++}
++
++void CGSH_OpenGL::WriteBackFramebuffer(const FramebufferPtr& framebuffer)
++{
++	//Games that read back from the frame they are drawing could ask for this for every sprite.
++	//Past this many per frame, keep upstream behaviour (stale RAM) instead of stalling.
++	static const uint32 maxWritebacksPerFrame = 8;
++	if(m_writebackCount >= maxWritebacksPerFrame) return;
++
++	uint32 psm = framebuffer->m_psm;
++	if((psm != PSMCT32) && (psm != PSMCT24) && (psm != PSMCT16) && (psm != PSMCT16S))
++	{
++		framebuffer->m_ramStale = false;
++		return;
++	}
++
++	FlushVertexBuffer();
++	m_writebackCount++;
++	framebuffer->m_ramStale = false;
++
++	uint32 x0 = framebuffer->m_drawX0, y0 = framebuffer->m_drawY0;
++	uint32 x1 = framebuffer->m_drawX1, y1 = framebuffer->m_drawY1;
++	uint32 scale = m_fbScale;
++	uint32 readWidth = (x1 - x0) * scale;
++	uint32 readHeight = (y1 - y0) * scale;
++
++	if(m_multisampleEnabled)
++	{
++		ResolveFramebufferMultisample(framebuffer, scale);
++	}
++
++	std::vector<uint32> pixels(readWidth * readHeight);
++	glBindFramebuffer(GL_READ_FRAMEBUFFER, m_multisampleEnabled ? framebuffer->m_resolveFramebuffer : framebuffer->m_framebuffer);
++	glPixelStorei(GL_PACK_ALIGNMENT, 4);
++	glReadPixels(x0 * scale, y0 * scale, readWidth, readHeight, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
++	CHECKGLERROR();
++	glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
++	m_validGlState &= ~GLSTATE_FRAMEBUFFER;
++
++	uint32 bufWidth = framebuffer->m_width / 64;
++	auto pixelAt = [&](uint32 x, uint32 y) { return pixels[((y - y0) * scale * readWidth) + ((x - x0) * scale)]; };
++	switch(psm)
++	{
++	case PSMCT32:
++	{
++		CGsPixelFormats::CPixelIndexorPSMCT32 indexor(m_pRAM, framebuffer->m_basePtr, bufWidth);
++		for(uint32 y = y0; y < y1; y++)
++			for(uint32 x = x0; x < x1; x++)
++				indexor.SetPixel(x, y, pixelAt(x, y));
++	}
++	break;
++	case PSMCT24:
++	{
++		CGsPixelFormats::CPixelIndexorPSMCT32 indexor(m_pRAM, framebuffer->m_basePtr, bufWidth);
++		for(uint32 y = y0; y < y1; y++)
++			for(uint32 x = x0; x < x1; x++)
++			{
++				auto address = indexor.GetPixelAddress(x, y);
++				(*address) = ((*address) & 0xFF000000) | (pixelAt(x, y) & 0x00FFFFFF);
++			}
++	}
++	break;
++	case PSMCT16:
++	case PSMCT16S:
++	{
++		auto convert = [](uint32 c) -> uint16 {
++			uint32 r = (c >> 3) & 0x1F, g = (c >> 11) & 0x1F, b = (c >> 19) & 0x1F, a = (c >> 31) & 1;
++			return static_cast<uint16>(r | (g << 5) | (b << 10) | (a << 15));
++		};
++		if(psm == PSMCT16)
++		{
++			CGsPixelFormats::CPixelIndexorPSMCT16 indexor(m_pRAM, framebuffer->m_basePtr, bufWidth);
++			for(uint32 y = y0; y < y1; y++)
++				for(uint32 x = x0; x < x1; x++)
++					indexor.SetPixel(x, y, convert(pixelAt(x, y)));
++		}
++		else
++		{
++			CGsPixelFormats::CPixelIndexorPSMCT16S indexor(m_pRAM, framebuffer->m_basePtr, bufWidth);
++			for(uint32 y = y0; y < y1; y++)
++				for(uint32 x = x0; x < x1; x++)
++					indexor.SetPixel(x, y, convert(pixelAt(x, y)));
++		}
++	}
++	break;
++	}
++
++	//Everything else that caches this memory has to reload it from RAM.
++	auto [address, size] = GetRectRange(framebuffer->m_basePtr, framebuffer->m_width, psm, y0, y1);
++	m_textureCache.InvalidateRange(address, size);
++	for(const auto& other : m_framebuffers)
++	{
++		if(other == framebuffer) continue;
++		other->m_cachedArea.Invalidate(address, size);
++	}
++	m_renderState.isTextureStateValid = false;
++}
++
++bool CGSH_OpenGL::CopyLocalToLocalInRam()
++{
++	auto bltBuf = make_convertible<BITBLTBUF>(m_nReg[GS_REG_BITBLTBUF]);
++	auto trxPos = make_convertible<TRXPOS>(m_nReg[GS_REG_TRXPOS]);
++	auto trxReg = make_convertible<TRXREG>(m_nReg[GS_REG_TRXREG]);
++	uint32 w = trxReg.nRRW, h = trxReg.nRRH;
++	if((w == 0) || (h == 0)) return false;
++
++	//Pixel values are read as 32-bit words, then written in the destination format.
++	auto read = [&](uint32 psm, uint32 ptr, uint32 bufWidth, uint32 sx, uint32 sy, std::vector<uint32>& out) -> bool {
++		out.resize(w * h);
++		switch(psm)
++		{
++		case PSMZ32:
++		case PSMZ24:
++		{
++			CGsPixelFormats::CPixelIndexorPSMZ32 indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++					out[x + y * w] = indexor.GetPixel(sx + x, sy + y);
++			return true;
++		}
++		case PSMCT32:
++		case PSMCT24:
++		case PSMT8H:
++		case PSMT4HL:
++		case PSMT4HH:
++		{
++			CGsPixelFormats::CPixelIndexorPSMCT32 indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++				{
++					uint32 v = indexor.GetPixel(sx + x, sy + y);
++					if(psm == PSMT8H) v >>= 24;
++					else if(psm == PSMT4HL) v = (v >> 24) & 0xF;
++					else if(psm == PSMT4HH) v = (v >> 28) & 0xF;
++					out[x + y * w] = v;
++				}
++			return true;
++		}
++		case PSMCT16:
++		{
++			CGsPixelFormats::CPixelIndexorPSMCT16 indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++					out[x + y * w] = indexor.GetPixel(sx + x, sy + y);
++			return true;
++		}
++		case PSMCT16S:
++		{
++			CGsPixelFormats::CPixelIndexorPSMCT16S indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++					out[x + y * w] = indexor.GetPixel(sx + x, sy + y);
++			return true;
++		}
++		case PSMZ16S:
++		{
++			CGsPixelFormats::CPixelIndexorPSMZ16S indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++					out[x + y * w] = indexor.GetPixel(sx + x, sy + y);
++			return true;
++		}
++		case PSMT8:
++		{
++			CGsPixelFormats::CPixelIndexorPSMT8 indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++					out[x + y * w] = indexor.GetPixel(sx + x, sy + y);
++			return true;
++		}
++		case PSMT4:
++		{
++			CGsPixelFormats::CPixelIndexorPSMT4 indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++					out[x + y * w] = indexor.GetPixel(sx + x, sy + y);
++			return true;
++		}
++		default:
++			return false;
++		}
++	};
++	auto write = [&](uint32 psm, uint32 ptr, uint32 bufWidth, uint32 dx, uint32 dy, const std::vector<uint32>& in) -> bool {
++		switch(psm)
++		{
++		case PSMZ32:
++		case PSMZ24:
++		{
++			CGsPixelFormats::CPixelIndexorPSMZ32 indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++				{
++					auto address = indexor.GetPixelAddress(dx + x, dy + y);
++					uint32 v = in[x + y * w];
++					(*address) = (psm == PSMZ24) ? (((*address) & 0xFF000000) | (v & 0x00FFFFFF)) : v;
++				}
++			return true;
++		}
++		case PSMCT32:
++		{
++			CGsPixelFormats::CPixelIndexorPSMCT32 indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++					indexor.SetPixel(dx + x, dy + y, in[x + y * w]);
++			return true;
++		}
++		case PSMCT24:
++		case PSMT8H:
++		case PSMT4HL:
++		case PSMT4HH:
++		{
++			CGsPixelFormats::CPixelIndexorPSMCT32 indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++				{
++					auto address = indexor.GetPixelAddress(dx + x, dy + y);
++					uint32 v = in[x + y * w];
++					if(psm == PSMT8H) (*address) = ((*address) & 0x00FFFFFF) | ((v & 0xFF) << 24);
++					else if(psm == PSMT4HL) (*address) = ((*address) & 0xF0FFFFFF) | ((v & 0xF) << 24);
++					else if(psm == PSMT4HH) (*address) = ((*address) & 0x0FFFFFFF) | ((v & 0xF) << 28);
++					else (*address) = ((*address) & 0xFF000000) | (v & 0x00FFFFFF);
++				}
++			return true;
++		}
++		case PSMCT16:
++		{
++			CGsPixelFormats::CPixelIndexorPSMCT16 indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++					indexor.SetPixel(dx + x, dy + y, static_cast<uint16>(in[x + y * w]));
++			return true;
++		}
++		case PSMCT16S:
++		{
++			CGsPixelFormats::CPixelIndexorPSMCT16S indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++					indexor.SetPixel(dx + x, dy + y, static_cast<uint16>(in[x + y * w]));
++			return true;
++		}
++		case PSMZ16S:
++		{
++			CGsPixelFormats::CPixelIndexorPSMZ16S indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++					indexor.SetPixel(dx + x, dy + y, static_cast<uint16>(in[x + y * w]));
++			return true;
++		}
++		case PSMT8:
++		{
++			CGsPixelFormats::CPixelIndexorPSMT8 indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++					indexor.SetPixel(dx + x, dy + y, static_cast<uint8>(in[x + y * w]));
++			return true;
++		}
++		case PSMT4:
++		{
++			CGsPixelFormats::CPixelIndexorPSMT4 indexor(m_pRAM, ptr, bufWidth);
++			for(uint32 y = 0; y < h; y++)
++				for(uint32 x = 0; x < w; x++)
++					indexor.SetPixel(dx + x, dy + y, static_cast<uint8>(in[x + y * w] & 0xF));
++			return true;
++		}
++		default:
++			return false;
++		}
++	};
++
++	std::vector<uint32> buffer;
++	if(!read(bltBuf.nSrcPsm, bltBuf.GetSrcPtr(), bltBuf.nSrcWidth, trxPos.nSSAX, trxPos.nSSAY, buffer)) return false;
++	if(!write(bltBuf.nDstPsm, bltBuf.GetDstPtr(), bltBuf.nDstWidth, trxPos.nDSAX, trxPos.nDSAY, buffer)) return false;
++
++	auto [address, size] = GsTransfer::GetDstRange(bltBuf, trxReg, trxPos);
++	m_textureCache.InvalidateRange(address, size);
++	for(const auto& framebuffer : m_framebuffers)
++	{
++		framebuffer->m_cachedArea.Invalidate(address, size);
++	}
++	m_renderState.isTextureStateValid = false;
++	return true;
++}
+diff --git a/Source/gs/GSH_OpenGL/GSH_OpenGL.h b/Source/gs/GSH_OpenGL/GSH_OpenGL.h
+index 290deb70..0be034ad 100644
+--- a/Source/gs/GSH_OpenGL/GSH_OpenGL.h
++++ b/Source/gs/GSH_OpenGL/GSH_OpenGL.h
+@@ -34,6 +34,10 @@ public:
+ 	void ProcessLocalToHostTransfer() override;
+ 	void ProcessLocalToLocalTransfer() override;
+ 	void ProcessClutTransfer(uint32, uint32) override;
++	void SyncRamWithRenderTargets(uint32, uint32) override;
++
++	//Play-2: write GPU-drawn framebuffers back to GS RAM when RAM is read (on by default).
++	static bool g_framebufferWriteback;
+ 
+ 	Framework::CBitmap GetScreenshot() override;
+ 
+@@ -247,6 +251,13 @@ private:
+ 		Framework::OpenGl::CRenderbuffer m_colorBufferMs;
+ 
+ 		CGsCachedArea m_cachedArea;
++
++		//Play-2: area drawn on the GPU since GS RAM was last updated from this framebuffer.
++		bool m_ramStale = false;
++		uint32 m_drawX0 = 0;
++		uint32 m_drawY0 = 0;
++		uint32 m_drawX1 = 0;
++		uint32 m_drawY1 = 0;
+ 	};
+ 	typedef std::shared_ptr<CFramebuffer> FramebufferPtr;
+ 	typedef std::vector<FramebufferPtr> FramebufferList;
+@@ -412,6 +423,13 @@ private:
+ 	void PalCache_Invalidate(uint32);
+ 
+ 	void PopulateFramebuffer(const FramebufferPtr&);
++	void MarkFramebufferDrawn(const FramebufferPtr&, uint32, uint32, uint32, uint32);
++	void WriteBackFramebuffer(const FramebufferPtr&);
++	bool CopyLocalToLocalInRam();
++	static std::pair<uint32, uint32> GetRectRange(uint32, uint32, uint32, uint32, uint32);
++	FramebufferPtr m_drawFramebuffer;
++	uint32 m_drawRect[4] = {};
++	uint32 m_writebackCount = 0;
+ 	void CommitFramebufferDirtyPages(const FramebufferPtr&, unsigned int, unsigned int);
+ 	void ResolveFramebufferMultisample(const FramebufferPtr&, uint32);
+ 
+diff --git a/Source/gs/GSH_OpenGL/GSH_OpenGL_Texture.cpp b/Source/gs/GSH_OpenGL/GSH_OpenGL_Texture.cpp
+index 01a12176..db323b5f 100644
+--- a/Source/gs/GSH_OpenGL/GSH_OpenGL_Texture.cpp
++++ b/Source/gs/GSH_OpenGL/GSH_OpenGL_Texture.cpp
+@@ -191,6 +191,13 @@ CGSH_OpenGL::TEXTURE_INFO CGSH_OpenGL::PrepareTexture(const TEX0& tex0)
+ 		return texInfo;
+ 	}
+ 
++	if(g_framebufferWriteback)
++	{
++		//Play-2: the texture is read from GS RAM; bring in anything drawn there on the GPU first.
++		auto [address, size] = GetRectRange(tex0.GetBufPtr(), tex0.GetBufWidth(), tex0.nPsm, 0, tex0.GetHeight());
++		SyncRamWithRenderTargets(address, size);
++	}
++
+ 	auto texture = m_textureCache.Search(tex0);
+ 	if(!texture)
+ 	{
+diff --git a/Source/gs/GSHandler.cpp b/Source/gs/GSHandler.cpp
+index 57e58ba9..c564c865 100644
+--- a/Source/gs/GSHandler.cpp
++++ b/Source/gs/GSHandler.cpp
+@@ -9,6 +9,7 @@
+ #include "../ee/INTC.h"
+ #include "GSHandler.h"
+ #include "GsPixelFormats.h"
++#include "GsTransferRange.h"
+ #include "string_format.h"
+ #include "ThreadUtils.h"
+ 
+@@ -933,12 +934,22 @@ void CGSHandler::BeginTransfer()
+ 
+ 		if(trxDir == 0)
+ 		{
++			{
++				auto trxPos = make_convertible<TRXPOS>(m_nReg[GS_REG_TRXPOS]);
++				auto [address, size] = GsTransfer::GetDstRange(bltBuf, trxReg, trxPos);
++				SyncRamWithRenderTargets(address, size);
++			}
+ 			BeginTransferWrite();
+ 			CLog::GetInstance().Print(LOG_NAME, "Starting transfer to 0x%08X, buffer size %d, psm: %d, size (%dx%d)\r\n",
+ 			                          bltBuf.GetDstPtr(), bltBuf.GetDstWidth(), bltBuf.nDstPsm, trxReg.nRRW, trxReg.nRRH);
+ 		}
+ 		else if(trxDir == 1)
+ 		{
++			{
++				auto trxPos = make_convertible<TRXPOS>(m_nReg[GS_REG_TRXPOS]);
++				auto [address, size] = GsTransfer::GetSrcRange(bltBuf, trxReg, trxPos);
++				SyncRamWithRenderTargets(address, size);
++			}
+ 			ProcessLocalToHostTransfer();
+ 			CLog::GetInstance().Print(LOG_NAME, "Starting transfer from 0x%08X, buffer size %d, psm: %d, size (%dx%d)\r\n",
+ 			                          bltBuf.GetSrcPtr(), bltBuf.GetSrcWidth(), bltBuf.nSrcPsm, trxReg.nRRW, trxReg.nRRH);
+@@ -947,6 +958,15 @@ void CGSHandler::BeginTransfer()
+ 	else if(trxDir == 2)
+ 	{
+ 		//Local to Local
++		{
++			auto bltBuf = make_convertible<BITBLTBUF>(m_nReg[GS_REG_BITBLTBUF]);
++			auto trxReg = make_convertible<TRXREG>(m_nReg[GS_REG_TRXREG]);
++			auto trxPos = make_convertible<TRXPOS>(m_nReg[GS_REG_TRXPOS]);
++			auto [srcAddress, srcSize] = GsTransfer::GetSrcRange(bltBuf, trxReg, trxPos);
++			auto [dstAddress, dstSize] = GsTransfer::GetDstRange(bltBuf, trxReg, trxPos);
++			SyncRamWithRenderTargets(srcAddress, srcSize);
++			SyncRamWithRenderTargets(dstAddress, dstSize);
++		}
+ 		ProcessLocalToLocalTransfer();
+ 	}
+ }
+@@ -1484,6 +1504,9 @@ void CGSHandler::SyncCLUT(const TEX0& tex0)
+ {
+ 	if(!ProcessCLD(tex0)) return;
+ 
++	//The CLUT is read from GS RAM below (CSM1: 16x16 32-bit or 16x16 16-bit, within one page).
++	SyncRamWithRenderTargets(tex0.GetCLUTPtr(), CGsPixelFormats::PAGESIZE);
++
+ 	//assert(IsPsmIDTEX(tex0.nPsm));
+ 	switch(tex0.nPsm)
+ 	{
+diff --git a/Source/gs/GSHandler.h b/Source/gs/GSHandler.h
+index 66bfe59a..6b55673f 100644
+--- a/Source/gs/GSHandler.h
++++ b/Source/gs/GSHandler.h
+@@ -871,6 +871,11 @@ public:
+ 	virtual void ProcessLocalToHostTransfer() = 0;
+ 	virtual void ProcessLocalToLocalTransfer() = 0;
+ 	virtual void ProcessClutTransfer(uint32, uint32) = 0;
++	//Play-2: lets a renderer write what it drew on the GPU back to GS RAM before RAM is read
++	//(textures, CLUTs, transfers). Default: nothing.
++	virtual void SyncRamWithRenderTargets(uint32, uint32)
++	{
++	}
+ 	void Flip(uint32 = 0);
+ 	void Finish(bool = false);
+ 
+@@ -1112,7 +1117,12 @@ protected:
+ 
+ 	uint32 m_drawCallCount = 0;
+ 
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++	//Single-threaded web build: GS commands are processed right away, one buffer is enough (saves 20 MB).
++	static constexpr int MAX_INFLIGHT_FRAMES = 1;
++#else
+ 	static constexpr int MAX_INFLIGHT_FRAMES = 2;
++#endif
+ 	RegisterWrite* m_writeBuffers[MAX_INFLIGHT_FRAMES] = {};
+ 
+ 	RegisterWrite* m_currentWriteBuffer = nullptr;
+diff --git a/Source/input/InputBindingManager.cpp b/Source/input/InputBindingManager.cpp
+index 15f07f5d..dba01d0f 100644
+--- a/Source/input/InputBindingManager.cpp
++++ b/Source/input/InputBindingManager.cpp
+@@ -634,8 +634,10 @@ CInputBindingManager::CMotorBinding::CMotorBinding(const BINDINGTARGET& binding,
+     , m_running(true)
+     , m_nextTimeout(std::chrono::steady_clock::now())
+ {
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+ 	m_thread = std::thread(&CInputBindingManager::CMotorBinding::ThreadProc, this);
+ 	Framework::ThreadUtils::SetThreadName(m_thread, "MotorBinding Thread");
++#endif
+ }
+ 
+ CInputBindingManager::CMotorBinding::CMotorBinding(ProviderMap& providers)
+diff --git a/Source/iop/IopBios.cpp b/Source/iop/IopBios.cpp
+index e6b722ae..ff7764f9 100644
+--- a/Source/iop/IopBios.cpp
++++ b/Source/iop/IopBios.cpp
+@@ -1,5 +1,6 @@
+ #include <vector>
+ #include <cstring>
++#include <cstdio>
+ 
+ #include "string_format.h"
+ #include "PtrStream.h"
+@@ -662,8 +663,15 @@ int32 CIopBios::LoadModuleFromPath(const char* path, uint32 loadAddress, bool ow
+ 	if(handle & 0x80000000)
+ 	{
+ 		CLog::GetInstance().Warn(LOGNAME, "Tried to load '%s' which couldn't be found.\r\n", path);
++#ifdef __EMSCRIPTEN__
++		//Reported to the web page (it suggests adding a real BIOS for missing rom0: modules).
++		printf("[play2] missing module: %s\n", path);
++#endif
+ 		return -1;
+ 	}
++#ifdef __EMSCRIPTEN__
++	if(!strncmp(path, "rom0:", 5)) printf("[play2] bios module: %s\n", path);
++#endif
+ 	Iop::Ioman::CScopedFile file(handle, *m_ioman);
+ 	auto stream = m_ioman->GetFileStream(file);
+ 	CElf32File module(*stream);
+diff --git a/Source/ui_js/CMakeLists.txt b/Source/ui_js/CMakeLists.txt
+index cf3518e4..261997d5 100644
+--- a/Source/ui_js/CMakeLists.txt
++++ b/Source/ui_js/CMakeLists.txt
+@@ -58,12 +58,20 @@ target_link_options(Play PRIVATE "-sUSE_ES6_IMPORT_META=0")
+ target_link_options(Play PRIVATE "-sEXPORTED_FUNCTIONS=['_main', '_initVm', '_EmptyBlockHandler', '_MemoryUtils_GetByteProxy', '_MemoryUtils_GetHalfProxy', '_MemoryUtils_GetWordProxy', '_MemoryUtils_GetDoubleProxy', '_MemoryUtils_SetByteProxy', '_MemoryUtils_SetHalfProxy', '_MemoryUtils_SetWordProxy', '_MemoryUtils_SetDoubleProxy', '_LWL_Proxy', '_LWR_Proxy', '_LDL_Proxy', '_LDR_Proxy', '_SWL_Proxy', '_SWR_Proxy', '_SDL_Proxy', '_SDR_Proxy']")
+ target_link_options(Play PRIVATE "-sEXPORTED_RUNTIME_METHODS=['ccall', 'FS']")
+ target_link_options(Play PRIVATE "-sFORCE_FILESYSTEM")
++# Play-2: per-game fixes (patches, idle loops, FPU rounding) were never available on the web.
++target_link_options(Play PRIVATE "--embed-file=${CMAKE_CURRENT_SOURCE_DIR}/../../GameConfig.xml@/usr/local/share/GameConfig.xml")
++set_property(TARGET Play APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../../GameConfig.xml)
+ target_link_options(Play PRIVATE "-sALLOW_TABLE_GROWTH")
+ target_link_options(Play PRIVATE "-sALLOW_MEMORY_GROWTH")
+ #target_link_options(Play PRIVATE "-sASSERTIONS=2")
+ target_link_options(Play PRIVATE "-sEXPORT_NAME=Play")
+-target_link_options(Play PRIVATE "-sPTHREAD_POOL_SIZE=2")
++if(NOT PLAY_JS_SINGLE_THREAD)
++	target_link_options(Play PRIVATE "-sPTHREAD_POOL_SIZE=2")
++	target_link_options(Play PRIVATE "-sOFFSCREEN_FRAMEBUFFER=1")
++else()
++	#Start with the memory the emulator needs (about 90 MB), so it doesn't grow (and copy itself) while starting.
++	target_link_options(Play PRIVATE "-sINITIAL_MEMORY=96MB")
++endif()
+ target_link_options(Play PRIVATE "-sWASM_BIGINT")
+-target_link_options(Play PRIVATE "-sOFFSCREEN_FRAMEBUFFER=1")
+ target_link_options(Play PRIVATE "-sENVIRONMENT=web,worker")
+ target_link_options(Play PRIVATE "-sUSE_WEBGL2=1")
+diff --git a/Source/ui_js/GSH_OpenGLJs.cpp b/Source/ui_js/GSH_OpenGLJs.cpp
+index 5c98e964..3e003818 100644
+--- a/Source/ui_js/GSH_OpenGLJs.cpp
++++ b/Source/ui_js/GSH_OpenGLJs.cpp
+@@ -1,7 +1,12 @@
+ #include "GSH_OpenGLJs.h"
+ 
+ CGSH_OpenGLJs::CGSH_OpenGLJs(EMSCRIPTEN_WEBGL_CONTEXT_HANDLE context)
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    : CGSH_OpenGL(false)
++    , m_context(context)
++#else
+     : m_context(context)
++#endif
+ {
+ }
+ 
+diff --git a/Source/ui_js/InputProviderEmscripten.cpp b/Source/ui_js/InputProviderEmscripten.cpp
+index 763bc0f8..e4004e43 100644
+--- a/Source/ui_js/InputProviderEmscripten.cpp
++++ b/Source/ui_js/InputProviderEmscripten.cpp
+@@ -85,17 +85,17 @@ BINDINGTARGET CInputProviderEmscripten::MakeBindingTarget(const EM_UTF8* code)
+ 		keyCode = INPUT_KEY_X;
+ 	else if(!strcmp(code, "KeyZ"))
+ 		keyCode = INPUT_KEY_Z;
+-	else if(!strcmp(code, "Key0"))
++	else if(!strcmp(code, "Key0") || !strcmp(code, "Digit0"))
+ 		keyCode = INPUT_KEY_0;
+-	else if(!strcmp(code, "Key1"))
++	else if(!strcmp(code, "Key1") || !strcmp(code, "Digit1"))
+ 		keyCode = INPUT_KEY_1;
+-	else if(!strcmp(code, "Key2"))
++	else if(!strcmp(code, "Key2") || !strcmp(code, "Digit2"))
+ 		keyCode = INPUT_KEY_2;
+-	else if(!strcmp(code, "Key3"))
++	else if(!strcmp(code, "Key3") || !strcmp(code, "Digit3"))
+ 		keyCode = INPUT_KEY_3;
+-	else if(!strcmp(code, "Key8"))
++	else if(!strcmp(code, "Key8") || !strcmp(code, "Digit8"))
+ 		keyCode = INPUT_KEY_8;
+-	else if(!strcmp(code, "Key9"))
++	else if(!strcmp(code, "Key9") || !strcmp(code, "Digit9"))
+ 		keyCode = INPUT_KEY_9;
+ 	else
+ 		keyCode = code[0];
+diff --git a/Source/ui_js/Main.cpp b/Source/ui_js/Main.cpp
+index 999e24ca..b6660b1c 100644
+--- a/Source/ui_js/Main.cpp
++++ b/Source/ui_js/Main.cpp
+@@ -1,4 +1,5 @@
+ #include <cstdio>
++#include <malloc.h>
+ #include <emscripten/bind.h>
+ #include "Ps2VmJs.h"
+ #include "GSH_OpenGLJs.h"
+@@ -7,6 +8,8 @@
+ #include "InputProviderEmscripten.h"
+ #include "ui_shared/StatsManager.h"
+ #include "DefaultAppConfig.h"
++#include "AppConfig.h"
++#include "PS2VM_Preferences.h"
+ 
+ CPs2VmJs* g_virtualMachine = nullptr;
+ CGSHandler::NewFrameEvent::Connection g_gsNewFrameConnection;
+@@ -45,6 +48,11 @@ extern "C" void initVm()
+ 	attr.majorVersion = 2;
+ 	attr.minorVersion = 0;
+ 	attr.alpha = false;
++	//Play! renders into its own framebuffers and only copies the result to the page, so the page's
++	//buffer needs no multisampling, depth or stencil (less GPU memory and work on low-end devices).
++	attr.antialias = false;
++	attr.depth = false;
++	attr.stencil = false;
+ 	g_context = emscripten_webgl_create_context("#outputCanvas", &attr);
+ 	assert(g_context >= 0);
+ 
+@@ -105,7 +113,12 @@ extern "C" void initVm()
+ 
+ 	{
+ 		g_soundHandler = new CSH_OpenAL();
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++		//Single-threaded build: the VM already runs on the main thread, OpenAL can be used directly.
++		g_virtualMachine->CreateSoundHandler([]() -> CSoundHandler* { return g_soundHandler; });
++#else
+ 		g_virtualMachine->CreateSoundHandler(CSH_OpenALProxy::GetFactoryFunction(g_soundHandler));
++#endif
+ 	}
+ 
+ 	g_gsNewFrameConnection = g_virtualMachine->GetGSHandler()->OnNewFrame.Connect(std::bind(&CStatsManager::OnGsNewFrame, &CStatsManager::GetInstance(), std::placeholders::_1));
+@@ -139,6 +152,59 @@ void clearStats()
+ 	CStatsManager::GetInstance().ClearStats();
+ }
+ 
++void pauseVm() { g_virtualMachine->PauseJs(); }
++void resumeVm() { g_virtualMachine->ResumeJs(); }
++bool isRunning() { return g_virtualMachine->GetStatus() == CVirtualMachine::RUNNING; }
++void saveState(std::string path) { g_virtualMachine->SaveStateJs(path); }
++void loadState(std::string path) { g_virtualMachine->LoadStateJs(path); }
++// Single-threaded build: run the emulator until the next frame. Returns 1 if a frame was produced.
++// (Threaded build: does nothing, the VM has its own thread.)
++int stepFrame()
++{
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++	return g_virtualMachine->StepFrame() ? 1 : 0;
++#else
++	return 0;
++#endif
++}
++bool isSingleThreaded()
++{
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++	return true;
++#else
++	return false;
++#endif
++}
++// EE (main CPU) speed in percent. Below 100 the emulated CPU does less work per frame: lighter on
++// slow devices, but some games may slow down or misbehave.
++// Play-2: GS framebuffer write-back (fixes black/scrambled render-to-texture effects, costs some speed).
++void setFbWriteback(bool enabled)
++{
++	CGSH_OpenGL::g_framebufferWriteback = enabled;
++}
++
++bool getFbWriteback()
++{
++	return CGSH_OpenGL::g_framebufferWriteback;
++}
++
++void setEeSpeed(int percent)
++{
++	if(percent < 10) percent = 10;
++	if(percent > 100) percent = 100;
++	g_virtualMachine->SetEeFrequencyScale(percent, 100);
++}
++// Bytes currently allocated by the emulator (for memory measurements).
++int heapUsed()
++{
++	struct mallinfo mi = mallinfo();
++	return mi.uordblks;
++}
++int stateOpStatus() { return g_virtualMachine->StateOpStatus(); }
++std::string getBasePath() { return CAppConfig::GetInstance().GetBasePath().string(); }
++// Folder the IOP reads rom0: files from (modules of a real BIOS can be put there).
++std::string rom0Path() { return CAppConfig::GetInstance().GetPreferencePath(PREF_PS2_ROM0_DIRECTORY).string(); }
++
+ EMSCRIPTEN_BINDINGS(Play)
+ {
+ 	using namespace emscripten;
+@@ -147,4 +213,18 @@ EMSCRIPTEN_BINDINGS(Play)
+ 	function("bootDiscImage", &bootDiscImage);
+ 	function("getFrames", &getFrames);
+ 	function("clearStats", &clearStats);
++	function("pauseVm", &pauseVm);
++	function("resumeVm", &resumeVm);
++	function("isRunning", &isRunning);
++	function("saveState", &saveState);
++	function("loadState", &loadState);
++	function("stateOpStatus", &stateOpStatus);
++	function("getBasePath", &getBasePath);
++	function("rom0Path", &rom0Path);
++	function("stepFrame", &stepFrame);
++	function("setEeSpeed", &setEeSpeed);
++	function("setFbWriteback", &setFbWriteback);
++	function("getFbWriteback", &getFbWriteback);
++	function("heapUsed", &heapUsed);
++	function("isSingleThreaded", &isSingleThreaded);
+ }
+diff --git a/Source/ui_js/Ps2VmJs.cpp b/Source/ui_js/Ps2VmJs.cpp
+index b779dbe8..068415a8 100644
+--- a/Source/ui_js/Ps2VmJs.cpp
++++ b/Source/ui_js/Ps2VmJs.cpp
+@@ -81,4 +81,35 @@ void CPs2VmJs::BootDiscImage(std::string path)
+ 		printf("Starting...\r\n");
+ 		ResumeImpl();
+ 	});
+-}
+\ No newline at end of file
++}
++
++void CPs2VmJs::PauseJs()
++{
++	PauseAsync();
++}
++
++void CPs2VmJs::ResumeJs()
++{
++	m_mailBox.SendCall([this]() { ResumeImpl(); });
++}
++
++void CPs2VmJs::SaveStateJs(std::string path)
++{
++	m_stateOp = SaveState(path);
++	m_hasStateOp = true;
++}
++
++void CPs2VmJs::LoadStateJs(std::string path)
++{
++	m_stateOp = LoadState(path);
++	m_hasStateOp = true;
++}
++
++//-1: nothing pending, 0: still running, 1: succeeded, 2: failed
++int CPs2VmJs::StateOpStatus()
++{
++	if(!m_hasStateOp) return -1;
++	if(m_stateOp.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return 0;
++	m_hasStateOp = false;
++	return m_stateOp.get() ? 1 : 2;
++}
+diff --git a/Source/ui_js/Ps2VmJs.h b/Source/ui_js/Ps2VmJs.h
+index 4484d5d1..c5ad43a3 100644
+--- a/Source/ui_js/Ps2VmJs.h
++++ b/Source/ui_js/Ps2VmJs.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "PS2VM.h"
++#include <future>
+ 
+ class CPs2VmJs : public CPS2VM
+ {
+@@ -9,4 +10,15 @@ public:
+ 
+ 	void BootElf(std::string);
+ 	void BootDiscImage(std::string);
++
++	//Added for the Play-2 web front-end (pause/resume and save states from JavaScript).
++	void PauseJs();
++	void ResumeJs();
++	void SaveStateJs(std::string);
++	void LoadStateJs(std::string);
++	int StateOpStatus();
++
++private:
++	std::future<bool> m_stateOp;
++	bool m_hasStateOp = false;
+ };
+diff --git a/deps/CodeGen/CMakeLists.txt b/deps/CodeGen/CMakeLists.txt
+index 836114a..694202f 100644
+--- a/deps/CodeGen/CMakeLists.txt
++++ b/deps/CodeGen/CMakeLists.txt
+@@ -256,5 +256,7 @@ if(EMSCRIPTEN)
+ 	target_link_options(CodeGenTestSuite PRIVATE "-sEXPORTED_FUNCTIONS=['_main', '_CCrc32Test_GetNextByte', '_CCrc32Test_GetTableValue', '_CCall64Test_Add64', '_CCall64Test_Sub64', '_CCall64Test_AddMul64', '_CCall64Test_AddMul64_2', '_RegAllocTempTest_DummyFunction']")
+ 	target_link_options(CodeGenTestSuite PRIVATE "-sALLOW_TABLE_GROWTH")
+ 	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fexceptions")
+-	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread")
++	if(NOT PLAY_JS_SINGLE_THREAD)
++		set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread")
++	endif()
+ endif()
+diff --git a/deps/CodeGen/src/WasmModuleBuilder.cpp b/deps/CodeGen/src/WasmModuleBuilder.cpp
+index 9f4ad6f..b2052d3 100644
+--- a/deps/CodeGen/src/WasmModuleBuilder.cpp
++++ b/deps/CodeGen/src/WasmModuleBuilder.cpp
+@@ -130,7 +130,11 @@ void CWasmModuleBuilder::WriteModule(Framework::CStream& stream)
+ 		WriteName(stream, "env");    //Import module name
+ 		WriteName(stream, "memory"); //Import field name
+ 		stream.Write8(Wasm::IMPORT_EXPORT_TYPE_MEMORY);
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++		stream.Write8(0x01);         //Has max, not shared (single-threaded build: memory isn't a SharedArrayBuffer)
++#else
+ 		stream.Write8(0x03);         //Limit type 3 (0x01 = has max, 0x02 = is shared?)
++#endif
+ 		stream.Write8(0x01);         //Min
+ 		WriteULeb128(stream, 32768); //Max (default Emscripten value)
+ 
+diff --git a/deps/Dependencies/cmake-modules/Header.cmake b/deps/Dependencies/cmake-modules/Header.cmake
+index 3195f06..12f28bb 100644
+--- a/deps/Dependencies/cmake-modules/Header.cmake
++++ b/deps/Dependencies/cmake-modules/Header.cmake
+@@ -25,7 +25,9 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL "${CMAKE_SOURCE_DIR}")
+ 		message("-- Generating for JavaScript -- ")
+ 		set(TARGET_PLATFORM_JS TRUE)
+ 		set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fexceptions")
+-		set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread")
++		if(NOT PLAY_JS_SINGLE_THREAD)
++			set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread")
++		endif()
+ 		add_definitions(-DHAVE_UNISTD_H) # Needed for zlib to build properly
+ 	else()
+ 		message("-- Generating for Unix compatible platform --")
