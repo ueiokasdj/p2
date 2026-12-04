@@ -1,0 +1,137 @@
+diff --git a/Source/ui_js/InputProviderEmscripten.cpp b/Source/ui_js/InputProviderEmscripten.cpp
+index 763bc0f8..e4004e43 100644
+--- a/Source/ui_js/InputProviderEmscripten.cpp
++++ b/Source/ui_js/InputProviderEmscripten.cpp
+@@ -85,17 +85,17 @@ BINDINGTARGET CInputProviderEmscripten::MakeBindingTarget(const EM_UTF8* code)
+ 		keyCode = INPUT_KEY_X;
+ 	else if(!strcmp(code, "KeyZ"))
+ 		keyCode = INPUT_KEY_Z;
+-	else if(!strcmp(code, "Key0"))
++	else if(!strcmp(code, "Key0") || !strcmp(code, "Digit0"))
+ 		keyCode = INPUT_KEY_0;
+-	else if(!strcmp(code, "Key1"))
++	else if(!strcmp(code, "Key1") || !strcmp(code, "Digit1"))
+ 		keyCode = INPUT_KEY_1;
+-	else if(!strcmp(code, "Key2"))
++	else if(!strcmp(code, "Key2") || !strcmp(code, "Digit2"))
+ 		keyCode = INPUT_KEY_2;
+-	else if(!strcmp(code, "Key3"))
++	else if(!strcmp(code, "Key3") || !strcmp(code, "Digit3"))
+ 		keyCode = INPUT_KEY_3;
+-	else if(!strcmp(code, "Key8"))
++	else if(!strcmp(code, "Key8") || !strcmp(code, "Digit8"))
+ 		keyCode = INPUT_KEY_8;
+-	else if(!strcmp(code, "Key9"))
++	else if(!strcmp(code, "Key9") || !strcmp(code, "Digit9"))
+ 		keyCode = INPUT_KEY_9;
+ 	else
+ 		keyCode = code[0];
+diff --git a/Source/ui_js/Main.cpp b/Source/ui_js/Main.cpp
+index 999e24ca..62df47b3 100644
+--- a/Source/ui_js/Main.cpp
++++ b/Source/ui_js/Main.cpp
+@@ -7,6 +7,7 @@
+ #include "InputProviderEmscripten.h"
+ #include "ui_shared/StatsManager.h"
+ #include "DefaultAppConfig.h"
++#include "AppConfig.h"
+ 
+ CPs2VmJs* g_virtualMachine = nullptr;
+ CGSHandler::NewFrameEvent::Connection g_gsNewFrameConnection;
+@@ -139,6 +140,14 @@ void clearStats()
+ 	CStatsManager::GetInstance().ClearStats();
+ }
+ 
++void pauseVm() { g_virtualMachine->PauseJs(); }
++void resumeVm() { g_virtualMachine->ResumeJs(); }
++bool isRunning() { return g_virtualMachine->GetStatus() == CVirtualMachine::RUNNING; }
++void saveState(std::string path) { g_virtualMachine->SaveStateJs(path); }
++void loadState(std::string path) { g_virtualMachine->LoadStateJs(path); }
++int stateOpStatus() { return g_virtualMachine->StateOpStatus(); }
++std::string getBasePath() { return CAppConfig::GetInstance().GetBasePath().string(); }
++
+ EMSCRIPTEN_BINDINGS(Play)
+ {
+ 	using namespace emscripten;
+@@ -147,4 +156,11 @@ EMSCRIPTEN_BINDINGS(Play)
+ 	function("bootDiscImage", &bootDiscImage);
+ 	function("getFrames", &getFrames);
+ 	function("clearStats", &clearStats);
++	function("pauseVm", &pauseVm);
++	function("resumeVm", &resumeVm);
++	function("isRunning", &isRunning);
++	function("saveState", &saveState);
++	function("loadState", &loadState);
++	function("stateOpStatus", &stateOpStatus);
++	function("getBasePath", &getBasePath);
+ }
+diff --git a/Source/ui_js/Ps2VmJs.cpp b/Source/ui_js/Ps2VmJs.cpp
+index b779dbe8..068415a8 100644
+--- a/Source/ui_js/Ps2VmJs.cpp
++++ b/Source/ui_js/Ps2VmJs.cpp
+@@ -81,4 +81,35 @@ void CPs2VmJs::BootDiscImage(std::string path)
+ 		printf("Starting...\r\n");
+ 		ResumeImpl();
+ 	});
+-}
+\ No newline at end of file
++}
++
++void CPs2VmJs::PauseJs()
++{
++	PauseAsync();
++}
++
++void CPs2VmJs::ResumeJs()
++{
++	m_mailBox.SendCall([this]() { ResumeImpl(); });
++}
++
++void CPs2VmJs::SaveStateJs(std::string path)
++{
++	m_stateOp = SaveState(path);
++	m_hasStateOp = true;
++}
++
++void CPs2VmJs::LoadStateJs(std::string path)
++{
++	m_stateOp = LoadState(path);
++	m_hasStateOp = true;
++}
++
++//-1: nothing pending, 0: still running, 1: succeeded, 2: failed
++int CPs2VmJs::StateOpStatus()
++{
++	if(!m_hasStateOp) return -1;
++	if(m_stateOp.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return 0;
++	m_hasStateOp = false;
++	return m_stateOp.get() ? 1 : 2;
++}
+diff --git a/Source/ui_js/Ps2VmJs.h b/Source/ui_js/Ps2VmJs.h
+index 4484d5d1..c5ad43a3 100644
+--- a/Source/ui_js/Ps2VmJs.h
++++ b/Source/ui_js/Ps2VmJs.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "PS2VM.h"
++#include <future>
+ 
+ class CPs2VmJs : public CPS2VM
+ {
+@@ -9,4 +10,15 @@ public:
+ 
+ 	void BootElf(std::string);
+ 	void BootDiscImage(std::string);
++
++	//Added for the Play-2 web front-end (pause/resume and save states from JavaScript).
++	void PauseJs();
++	void ResumeJs();
++	void SaveStateJs(std::string);
++	void LoadStateJs(std::string);
++	int StateOpStatus();
++
++private:
++	std::future<bool> m_stateOp;
++	bool m_hasStateOp = false;
+ };
